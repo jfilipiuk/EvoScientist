@@ -1,0 +1,66 @@
+name: sandbox-probe
+
+on:
+  push:
+    branches: [probe/867-runner]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 1. Runner facts, before anything is installed
+        run: |
+          uname -a
+          grep PRETTY_NAME /etc/os-release
+          echo "bwrap preinstalled: $(command -v bwrap || echo no)"
+          echo "apparmor_restrict_unprivileged_userns: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1)"
+          echo "unprivileged_userns_clone: $(cat /proc/sys/kernel/unprivileged_userns_clone 2>&1)"
+          echo "lsm: $(cat /sys/kernel/security/lsm 2>&1)"
+          echo "dockerenv: $(test -e /.dockerenv && echo yes || echo no)"
+          echo "sudo -n true: $(sudo -n true && echo works || echo refused)"
+          ls /etc/apparmor.d | grep -i -e bwrap -e unpriv || echo "no bwrap profile in /etc/apparmor.d"
+          ls /usr/share/apparmor/extra-profiles 2>/dev/null | grep -i bwrap || echo "no bwrap profile in extra-profiles"
+
+      - name: 2. Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          bwrap --version
+          ls /etc/apparmor.d | grep -i bwrap || echo "still no bwrap profile in /etc/apparmor.d after the install"
+
+      - name: 3. Probe WITHOUT an AppArmor profile (bubblewrap may fail here; Landlock should work)
+        run: python3 sandbox_probe.py
+
+      - name: 4. Load the per-binary profile from the issue
+        run: |
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap && echo "profile loaded" || echo "apparmor_parser FAILED"
+          echo "apparmor_restrict_unprivileged_userns is still: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1)"
+
+      - name: 5. Probe WITH the profile
+        run: python3 sandbox_probe.py
+
+      - name: 6. sudo inside each sandbox (the runner has passwordless sudo)
+        run: |
+          mkdir -p "$HOME/ws"
+          echo "--- no sandbox"; sh -c 'sudo -n true; echo "exit $?"'
+          echo "--- bubblewrap"
+          bwrap --ro-bind / / --dev /dev --bind /proc /proc --bind "$HOME/ws" "$HOME/ws" --unshare-user --cap-drop ALL -- /bin/sh -c 'sudo -n true; echo "exit $?"' 2>&1 || true
+          echo "--- Landlock"
+          python3 -I -S sandbox_probe.py --launcher --rw "$HOME/ws" --wf /dev/null --wf /proc -- /bin/sh -c 'sudo -n true; echo "exit $?"' 2>&1 || true
+
+      - name: 7. A binary outside /usr/bin does not match the profile
+        run: |
+          cp /usr/bin/bwrap "$HOME/bwrap-copy"
+          "$HOME/bwrap-copy" --ro-bind / / --unshare-user -- /bin/true && echo "copy: starts" || echo "copy: does not start"
